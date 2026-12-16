@@ -1000,6 +1000,19 @@
     .transcript-entry.remote {
       border-left: 3px solid var(--cyan);
     }
+    .transcript-entry.event {
+      border-left: 3px solid var(--amber);
+      background: rgba(255, 176, 32, 0.08);
+      padding: 8px 11px;
+    }
+    .transcript-entry.event .transcript-speaker {
+      color: var(--amber);
+    }
+    .transcript-entry.event .transcript-body {
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+      font-style: italic;
+    }
     @keyframes fadeSlide {
       from { opacity: 0; transform: translateY(6px); }
       to { opacity: 1; transform: translateY(0); }
@@ -1889,7 +1902,7 @@
         // Audio / PTT state
         localAudioStream: null,
         isTransmitting: false,
-        openMicMode: false,
+        openMicMode: true,
         micMuted: false,
         speakerMuted: false,
         selectedAudioInput: '',
@@ -1908,8 +1921,9 @@
         activeSpeakerName: null,
         rttMs: null,
 
-        // Transcription state
+        // Transcription state (enabled by default; works across both audio and video modes)
         sttSupported: Boolean(window.SpeechRecognition || window.webkitSpeechRecognition),
+        sttAutoStart: true,
         sttEnabled: false,
         sttPaused: false,
         sttLang: Utils.storageGet('talkie_stt_lang', 'en-US'),
@@ -2188,6 +2202,10 @@
           if (ph) ph.classList.add('hidden');
           if (tile) tile.classList.toggle('rear-cam', state.facingMode === 'environment');
           UI.updateMediaIndicator();
+          // Keep live transcription active when camera/mic stream initializes for video calls
+          if (state.sttSupported && state.sttAutoStart && !state.sttPaused) {
+            setTimeout(() => TranscriptionEngine.ensureRunning(), 300);
+          }
           return stream;
         }
 
@@ -2425,13 +2443,31 @@
             UI.renderParticipants();
             UI.updateRoomControls(true);
 
+            // Ensure mic is live on join (unless explicitly muted)
+            if (state.openMicMode && !state.micMuted) {
+              AudioEngine.setTransmitActive(true);
+              const selfP = state.participants.get(id);
+              if (selfP) selfP.speaking = true;
+              updateActiveSpeaker();
+              UI.renderParticipants();
+            }
+
             if (state.isHost) {
               UI.toast(`Created & joined channel "${state.roomCode.toUpperCase()}" (Room Host)`, 'success');
+              TranscriptionEngine.logEvent(`${state.displayName} created and joined room ${state.roomCode.toUpperCase()}`);
             } else {
               UI.toast(`Joined channel "${state.roomCode.toUpperCase()}"`, 'success');
+              TranscriptionEngine.logEvent(`${state.displayName} joined room ${state.roomCode.toUpperCase()}`);
               connectToHost(hostId);
             }
 
+            // Keep transcription on by default for both audio and video calls
+            if (state.sttSupported && state.sttAutoStart && !state.sttPaused) {
+              TranscriptionEngine.ensureRunning();
+            }
+
+            UI.updatePttUi();
+            UI.updateMuteButtons();
             startStatsMonitor();
           });
 
@@ -2550,10 +2586,16 @@
               });
               UI.renderParticipants();
               if (isNew) {
-                UI.toast(`${Utils.sanitizeName(msg.name)} joined the channel`, 'info');
+                const remoteName = Utils.sanitizeName(msg.name);
+                UI.toast(`${remoteName} joined the channel`, 'info');
+                TranscriptionEngine.logEvent(`${remoteName} joined the room`);
                 // Establish WebRTC audio call deterministically to prevent duplicate calls
                 if (state.myPeerId < remoteId) {
                   initiateAudioCall(remoteId);
+                }
+                // Share our live speaking state if mic is already open
+                if (state.openMicMode && !state.micMuted) {
+                  try { conn.send({ type: 'SPEAKING_STATE', speaking: true }); } catch {}
                 }
               }
               if (state.isHost) broadcastRoster();
@@ -2586,8 +2628,13 @@
             case 'NAME_UPDATE': {
               const p = state.participants.get(remoteId);
               if (p) {
-                p.name = Utils.sanitizeName(msg.name);
-                UI.renderParticipants();
+                const oldName = p.name;
+                const newName = Utils.sanitizeName(msg.name);
+                if (oldName !== newName) {
+                  p.name = newName;
+                  UI.renderParticipants();
+                  TranscriptionEngine.logEvent(`${oldName} changed name to ${newName}`);
+                }
               }
               break;
             }
@@ -2618,23 +2665,29 @@
 
             case 'VIDEO_INVITE': {
               const caller = state.participants.get(remoteId);
-              UI.showIncomingCall(remoteId, caller ? caller.name : Utils.sanitizeName(msg.name));
+              const callerName = caller ? caller.name : Utils.sanitizeName(msg.name);
+              UI.showIncomingCall(remoteId, callerName);
+              TranscriptionEngine.logEvent(`${callerName} started a video call`);
               break;
             }
 
             case 'VIDEO_REJECT': {
               const peerObj = state.participants.get(remoteId);
-              UI.toast(`${peerObj?.name || 'Participant'} declined the video call`, 'info');
+              const peerName = peerObj?.name || 'Participant';
+              UI.toast(`${peerName} declined the video call`, 'info');
+              TranscriptionEngine.logEvent(`${peerName} declined the video call`);
               break;
             }
 
             case 'VIDEO_END': {
               const peerObj = state.participants.get(remoteId);
+              const peerName = peerObj?.name || 'Participant';
               if (peerObj && peerObj.videoCall) {
                 peerObj.videoCall.close();
                 peerObj.videoCall = null;
               }
               VideoEngine.removeRemoteVideo(remoteId);
+              TranscriptionEngine.logEvent(`${peerName} ended the video call`);
               break;
             }
           }
@@ -2686,6 +2739,7 @@
               }
             });
             UI.toast('Video call started', 'success');
+            TranscriptionEngine.logEvent(`${state.displayName} started a video call`);
           } catch (err) {
             UI.showError('Camera/Mic access required for video call: ' + err.message);
           }
@@ -2729,6 +2783,7 @@
               startVideoCallToAll();
             }
             UI.toast('Video call connected', 'success');
+            TranscriptionEngine.logEvent(`${state.displayName} joined the video call`);
           } catch (err) {
             UI.showError('Could not start camera to accept call: ' + err.message);
           }
@@ -2749,6 +2804,7 @@
             }
           }
           UI.toast('Video call declined', 'info');
+          TranscriptionEngine.logEvent(`${state.displayName} declined the video call`);
         }
 
         function endVideoCall() {
@@ -2765,6 +2821,10 @@
           UI.updateVideoButtons();
           UI.switchMode('audio');
           UI.toast('Video call ended — back to Walkie-Talkie mode', 'info');
+          TranscriptionEngine.logEvent(`${state.displayName} ended the video call`);
+          if (state.sttSupported && state.sttAutoStart && !state.sttPaused) {
+            setTimeout(() => TranscriptionEngine.ensureRunning(), 250);
+          }
         }
 
         function attachMediaCall(call, kind) {
@@ -2827,6 +2887,7 @@
           updateActiveSpeaker();
           UI.renderParticipants();
           UI.toast(`${p.name} left the channel`, 'info');
+          TranscriptionEngine.logEvent(`${p.name} left the room`);
         }
 
         function updateActiveSpeaker() {
@@ -2869,6 +2930,8 @@
         }
 
         function leaveRoom() {
+          const wasConnected = state.connectionStatus !== 'DISCONNECTED';
+          const prevRoom = state.roomCode.toUpperCase();
           intentionalLeave = true;
           clearInterval(statsInterval);
           clearTimeout(reconnectTimer);
@@ -2906,7 +2969,10 @@
           UI.updateSpeakingBanner();
           UI.updateQualityIndicator();
           UI.updateMediaIndicator();
-          UI.toast('Left channel', 'info');
+          if (wasConnected) {
+            TranscriptionEngine.logEvent(`${state.displayName} left room ${prevRoom}`);
+            UI.toast('Left channel', 'info');
+          }
         }
 
         return {
@@ -3038,7 +3104,15 @@
           UI.updateInterim('');
         }
 
-        function stop() {
+        function ensureRunning() {
+          if (!state.sttSupported || state.sttPaused) return;
+          if (!state.sttEnabled || !recognition) {
+            start();
+          }
+        }
+
+        function stop(userInitiated = false) {
+          if (userInitiated) state.sttAutoStart = false;
           state.sttEnabled = false;
           state.sttPaused = false;
           stopInternal();
@@ -3077,6 +3151,19 @@
           appendEntry(entry);
         }
 
+        function logEvent(text) {
+          const now = Date.now();
+          appendEntry({
+            id: `ev-${now}-${Utils.uid(4)}`,
+            timestamp: Utils.formatTime(new Date(now)),
+            iso: new Date(now).toISOString(),
+            speaker: 'Event',
+            text: String(text || '').trim(),
+            isSelf: false,
+            isEvent: true
+          });
+        }
+
         function clear() {
           state.transcripts = [];
           state.unreadTranscriptCount = 0;
@@ -3087,7 +3174,7 @@
         function getParticipantNames() {
           const names = new Set();
           state.participants.forEach(p => names.add(p.name));
-          state.transcripts.forEach(t => names.add(t.speaker));
+          state.transcripts.forEach(t => { if (!t.isEvent) names.add(t.speaker); });
           return Array.from(names);
         }
 
@@ -3104,7 +3191,11 @@
               '---',
               ''
             ].join('\n');
-            const body = state.transcripts.map(t => `**${t.timestamp} – ${t.speaker}**\n> "${t.text}"\n`).join('\n');
+            const body = state.transcripts.map(t =>
+              t.isEvent
+                ? `_${t.timestamp} — ${t.text}_\n`
+                : `**${t.timestamp} – ${t.speaker}**\n> "${t.text}"\n`
+            ).join('\n');
             return header + body;
           }
           const header = [
@@ -3115,7 +3206,11 @@
             `========================================`,
             ''
           ].join('\n');
-          const body = state.transcripts.map(t => `${t.timestamp} – ${t.speaker}\n"${t.text}"\n`).join('\n');
+          const body = state.transcripts.map(t =>
+            t.isEvent
+              ? `[${t.timestamp}] * ${t.text}\n`
+              : `${t.timestamp} – ${t.speaker}\n"${t.text}"\n`
+          ).join('\n');
           return header + body;
         }
 
@@ -3151,10 +3246,12 @@
         return {
           initNotice,
           start,
+          ensureRunning,
           stop,
           togglePause,
           setLanguage,
           receiveRemoteEntry,
+          logEvent,
           clear,
           download,
           copyAll
@@ -3471,14 +3568,26 @@
           }
 
           const nearBottom = (feed.scrollHeight - feed.scrollTop - feed.clientHeight) < 80;
-          feed.innerHTML = filtered.map(t => `
-            <div class="transcript-entry ${t.isSelf ? 'self' : 'remote'}">
-              <div class="transcript-head">
-                <span class="transcript-speaker">${Utils.escapeHtml(t.timestamp)} – ${Utils.escapeHtml(t.speaker)}</span>
+          feed.innerHTML = filtered.map(t => {
+            if (t.isEvent) {
+              return `
+                <div class="transcript-entry event">
+                  <div class="transcript-head">
+                    <span class="transcript-speaker">${Utils.escapeHtml(t.timestamp)} – Event</span>
+                  </div>
+                  <div class="transcript-body">${Utils.escapeHtml(t.text)}</div>
+                </div>
+              `;
+            }
+            return `
+              <div class="transcript-entry ${t.isSelf ? 'self' : 'remote'}">
+                <div class="transcript-head">
+                  <span class="transcript-speaker">${Utils.escapeHtml(t.timestamp)} – ${Utils.escapeHtml(t.speaker)}</span>
+                </div>
+                <div class="transcript-body">"${Utils.escapeHtml(t.text)}"</div>
               </div>
-              <div class="transcript-body">"${Utils.escapeHtml(t.text)}"</div>
-            </div>
-          `).join('');
+            `;
+          }).join('');
 
           if (nearBottom) feed.scrollTop = feed.scrollHeight;
         }
@@ -3669,6 +3778,9 @@
 
           setStatus('DISCONNECTED');
           TranscriptionEngine.initNotice();
+          if (state.sttSupported && state.sttAutoStart) {
+            UI.updateSttBadge('AUTO');
+          }
           AudioEngine.startVisualizer();
           updateMuteButtons();
 
@@ -3795,7 +3907,15 @@
 
           document.getElementById('openMicToggleBtn')?.addEventListener('click', () => {
             state.openMicMode = !state.openMicMode;
-            AudioEngine.setTransmitActive(state.openMicMode && !state.micMuted);
+            const live = state.openMicMode && !state.micMuted && state.connectionStatus === 'CONNECTED';
+            AudioEngine.setTransmitActive(live);
+            const self = state.participants.get(state.myPeerId);
+            if (self) self.speaking = live;
+            if (state.connectionStatus === 'CONNECTED') {
+              ConnectionManager.broadcast({ type: 'SPEAKING_STATE', speaking: live });
+              ConnectionManager.updateActiveSpeaker();
+              renderParticipants();
+            }
             updateMuteButtons();
             updatePttUi();
             toast(state.openMicMode ? 'Hands-free open mic enabled' : 'Push-to-Talk mode enabled', 'info');
@@ -3812,8 +3932,12 @@
 
           // Transcription Controls
           document.getElementById('toggleSttBtn')?.addEventListener('click', () => {
-            if (state.sttEnabled) TranscriptionEngine.stop();
-            else TranscriptionEngine.start();
+            if (state.sttEnabled) {
+              TranscriptionEngine.stop(true);
+            } else {
+              state.sttAutoStart = true;
+              TranscriptionEngine.start();
+            }
           });
           document.getElementById('pauseSttBtn')?.addEventListener('click', () => TranscriptionEngine.togglePause());
           document.getElementById('sttLangSelect')?.addEventListener('change', (e) => TranscriptionEngine.setLanguage(e.target.value));
